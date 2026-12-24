@@ -1767,7 +1767,15 @@ NVN(nvnCommandBufferAddCommandMemory, void, NVNcommandBuffer *c, const NVNmemory
     vpool_taken(pl);
     if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.grants++; g_cs.grant_bytes += n; if (!g_cs.grant_min || n < g_cs.grant_min) g_cs.grant_min = n; if (n > g_cs.grant_max) g_cs.grant_max = n; pthread_mutex_unlock(&g_cs_mu); }
     { static int cblog = -1; if (cblog < 0) cblog = getenv("DM_NVN_CBLOG") != NULL; static uint64_t ng; if (cblog && (++ng <= 60 || ng % 500 == 0)) LOG("[nvn] AddCommandMemory #%llu cmd=%p pool %p +%#lx length %#zx (recording %d)", (unsigned long long)ng, (void *)c, (const void *)pl, (long)off, n, CB(c)->recording); }
-    cmd_new_segment(CB(c), pl->mem + off, n);
+    cmd_t *o = CB(c);
+    cmd_new_segment(o, pl->mem + off, n);
+    // A wrapping callback can grant the entire ring again. Only the prefix before
+    // this recording is writable until EndRecording, even if the grant is larger.
+    o->ring_end = NULL;
+    if (o->recording == 1 && (uintptr_t)o->begin >= (uintptr_t)o->cur && (uintptr_t)o->begin < (uintptr_t)o->end) {
+        o->ring_end = o->end;
+        o->end = o->begin;
+    }
     CB(c)->used = 0;   // GetCommandMemoryUsed counts from the start of the memory the game last added, across recordings (see there)
 }
 // Control memory: each recording's control list (nvn_obj.h ctl_e). A non-final entry is written only with 8 bytes left after it, so a list cut off by new control memory can always
@@ -1818,6 +1826,14 @@ NVN(nvnCommandBufferAddControlMemory, void, NVNcommandBuffer *c, void *m, size_t
 // Get space for one record; if not enough, call back into the game per the NVN convention to add command memory. The record joins the recording's open piece of the control list
 static __attribute__((noinline, cold)) uint8_t *cmd_alloc_slow(cmd_t *o, uint32_t size) {
     for (int tries = 0; !o->cur || o->cur + size > o->end; tries++) {
+        if (o->ring_end) {
+            // The callback cannot free bytes belonging to this recording. Tie
+            // overflow storage to its first byte, including on subsequent spills.
+            size_t n = hostseg_size(o, 0, size);
+            ctl_chunk_close(o);
+            cmd_new_segment(o, hostseg_take(o, n, o->begin, 1), n);
+            break;
+        }
         // The record goes here in the game's count, though it does not fit: a lent segment hanging off this position belongs to a dead list (see hostseg_take)
         if (o->recording && o->cur && o->cur < o->end) { cmd_own_at(o, o->cur); hostseg_written(o, o->cur, 1); }
         // The game's callback cannot supply enough (newer-SDK games hand out small chunks sized for real-device commands, or disable the callback and manage memory themselves): continue recording in a host segment instead of aborting
@@ -1869,6 +1885,12 @@ NVN(nvnCommandBufferEndRecording, NVNcommandHandle, NVNcommandBuffer *c) {
     if (!o->ctl_q[0]) o->ctl_q[0] = ctl_e(CTL_CHUNK, NULL, 0);
     ctl_flush(o); ctl_put(o, o->ctl_q[0] | CTL_LAST); o->ctl_q[0] = 0;
     uint8_t *h = o->ctl_list; o->ctl_list = NULL; o->recording = 0;
+    if (o->ring_end) {
+        if (o->end != o->begin) o->cur = o->ring_end; // overflow exhausted the grant
+        o->end = o->ring_end;
+        o->ring_end = NULL;
+        o->own_back = 0;
+    }
     return (NVNcommandHandle)h;
 }
 NVN(nvnCommandBufferIsRecording, NVNboolean, const NVNcommandBuffer *c) { return ((const cmd_t *)c)->recording != 0; }

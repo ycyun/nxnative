@@ -1622,6 +1622,24 @@ int main(void) {
         P(nvnQueueSubmitCommands)(&q, 1, &hcopy); P(nvnQueueFinish)(&q);
         EXPECT("CopyCommands preserved split UpdateUniformBuffer bytes", 0, memcmp(dst_b, pat, sizeof pat));
         EXPECT("FenceSync after CopyCommands signaled sf2", 0, P(nvnSyncWait)(&sf2, 0));
+        // A wrapping callback hands back the entire ring, including the first record of the active recording.
+        // The first and last writes have different destinations, so losing either is observable even with valid headers.
+        for (int pass = 0; pass < 3; pass++) {
+            // No prefix, room for one more update, or a prefix too short for one.
+            const size_t offsets[] = {0, 512, 128};
+            size_t start = offsets[pass];
+            rctx = (ring_cb_ctx){ &rp, NULL, 0, 1024, start, 0, 0 };
+            P(nvnCommandBufferAddCommandMemory)(&cr, &rp, start, 1024 - start);
+            memset(dst_b, 0, sizeof dst_b);
+            P(nvnCommandBufferBeginRecording)(&cr);
+            for (int i = 0; i < 3; i++)
+                P(nvnCommandBufferUpdateUniformBuffer)(&cr, (NVNbufferAddress)(uintptr_t)dst_b, sizeof dst_b, 480*i, 480, pat + 480*i);
+            NVNcommandHandle wrapped = P(nvnCommandBufferEndRecording)(&cr);
+            EXPECT("ring callback reached", 1, rctx.calls);
+            EXPECT("ring size after overflow", 1024, P(nvnCommandBufferGetCommandMemorySize)(&cr));
+            P(nvnQueueSubmitCommands)(&q, 1, &wrapped); P(nvnQueueFinish)(&q);
+            EXPECT("wrapped recording kept all three updates", 0, memcmp(dst_b, pat, 1440));
+        }
         P(nvnCommandBufferFinalize)(&cr); P(nvnCommandBufferFinalize)(&ccall); P(nvnCommandBufferFinalize)(&ccopy);
         P(nvnSyncFinalize)(&sf); P(nvnSyncFinalize)(&sf2); P(nvnSyncFinalize)(&sw);
         P(nvnMemoryPoolFinalize)(&rp); P(nvnMemoryPoolFinalize)(&dp);
